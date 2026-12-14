@@ -3,6 +3,7 @@ name: Build Reckless for Android
 on:
   push:
     branches: [main]
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'build/**', 'deps/**']
   workflow_dispatch:
 
 permissions:

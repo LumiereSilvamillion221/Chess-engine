@@ -1,0 +1,86 @@
+name: Build Lc0 (Leela Chess Zero) for Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "lc0 branch, tag or commit to build"
+        default: "master"
+  push:
+    paths: ['.github/workflows/lc0-android.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone lc0
+        run: |
+          git clone https://github.com/LeelaChessZero/lc0.git
+          cd lc0
+          git checkout "${{ inputs.ref || 'master' }}"
+          git submodule update --init --recursive
+          echo "SHA=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          git log -1 --format='%h %cs %s'
+
+      - name: Tools (meson, ninja, ISPC, OpenBLAS)
+        run: |
+          pip install meson ninja
+          curl -sSL https://github.com/ispc/ispc/releases/download/v1.13.0/ispc-v1.13.0-linux.tar.gz | tar xz
+          echo "$PWD/ispc-v1.13.0-linux/bin" >> "$GITHUB_PATH"
+          curl -sSL -o ob.zip https://github.com/borg323/OpenBLAS/releases/download/android-0.3.27/openblas-android-aarch64.zip
+          unzip -q ob.zip -d openblas
+          OB_INC=$(find "$PWD/openblas" -type d -name include | head -1)
+          OB_LIB=$(find "$PWD/openblas" -type d -name lib | head -1)
+          echo "OB_INC=$OB_INC" >> "$GITHUB_ENV"
+          echo "OB_LIB=$OB_LIB" >> "$GITHUB_ENV"
+          ls "$OB_INC" "$OB_LIB"
+
+      - name: Android NDK on PATH
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "Using NDK: $NDK"
+
+      - name: Build (arm64-v8a)
+        working-directory: lc0
+        run: |
+          set -o pipefail
+          {
+            # same Android tuning the official Lc0 Android build uses
+            echo '#define DEFAULT_MAX_PREFETCH 0' > src/search/classic/params_override.h
+            meson setup arm64-v8a --buildtype release -Dgtest=false \
+              -Dopenblas_include="$OB_INC" -Dopenblas_libdirs="$OB_LIB" \
+              -Dembed=false -Ddefault_library=static \
+              --cross-file cross-files/aarch64-linux-android
+            ninja -C arm64-v8a
+            "$NDK_BIN/llvm-strip" arm64-v8a/lc0
+          } 2>&1 | tee ../build.log
+          cp arm64-v8a/lc0 "../lc0-android-arm64-v8a-${SHA}"
+          file "../lc0-android-arm64-v8a-${SHA}" || true
+          ls -lh ../lc0-android-arm64-v8a-*
+
+      - name: Save log branch on failure
+        if: failure()
+        run: |
+          git config --global user.name "ci"; git config --global user.email "ci@users.noreply.github.com"
+          mkdir ../logs && tail -n 250 build.log > ../logs/lc0-build.log || true
+          cd ../logs && git init -q && git checkout -q -b ci-logs && git add . && git commit -qm "lc0 build log" \
+            && git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-logs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lc0-android-arm64-v8a
+          path: lc0-android-arm64-v8a-*
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="lc0-$(date +%Y%m%d)-${SHA}"
+          gh release create "$TAG" lc0-android-arm64-v8a-* --repo "$GITHUB_REPOSITORY" \
+            --title "Lc0 for Android ($TAG)" \
+            --notes "Lc0 development build (master @ ${SHA}), arm64-v8a, OpenBLAS CPU backend. No network included: set the WeightsFile option to your .pb.gz / .onnx weights. GPL-3.0."
