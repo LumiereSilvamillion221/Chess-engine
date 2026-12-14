@@ -1,0 +1,202 @@
+name: Build Lc0 OEX app (Lc0 + net, for DroidFish)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "lc0 branch, tag or commit"
+        default: "master"
+      net_url:
+        description: "Network (.pb.gz) to bundle inside the app"
+        default: "https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz"
+  push:
+    paths: ['.github/workflows/lc0-oex.yml']
+
+permissions:
+  contents: write
+
+env:
+  NET_URL: ${{ inputs.net_url || 'https://storage.lczero.org/files/networks-contrib/t1-256x10-distilled-swa-2432500.pb.gz' }}
+
+jobs:
+  oex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone lc0 and the OEX app skeleton
+        run: |
+          git clone https://github.com/LeelaChessZero/lc0.git
+          git -C lc0 checkout "${{ inputs.ref || 'master' }}"
+          git -C lc0 submodule update --init --recursive
+          echo "SHA=$(git -C lc0 rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          git clone --branch lc0 --single-branch https://github.com/LeelaChessZero/chessenginesupport-androidlib.git oex
+          NETFILE=$(basename "$NET_URL" .pb.gz)
+          echo "NETNAME=$NETFILE" >> "$GITHUB_ENV"
+
+      - name: Tools (meson, ninja, ISPC, OpenBLAS, NDK)
+        run: |
+          pip install meson ninja
+          curl -sSL https://github.com/ispc/ispc/releases/download/v1.13.0/ispc-v1.13.0-linux.tar.gz | tar xz
+          echo "$PWD/ispc-v1.13.0-linux/bin" >> "$GITHUB_PATH"
+          curl -sSL -o ob.zip https://github.com/borg323/OpenBLAS/releases/download/android-0.3.27/openblas-android-aarch64.zip
+          unzip -q ob.zip -d openblas
+          echo "OB_INC=$(find "$PWD/openblas" -type d -name include | head -1)" >> "$GITHUB_ENV"
+          echo "OB_LIB=$(find "$PWD/openblas" -type d -name lib | head -1)" >> "$GITHUB_ENV"
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build lc0 with embedded-net support
+        working-directory: lc0
+        run: |
+          set -o pipefail
+          {
+            echo '#define DEFAULT_MAX_PREFETCH 0' > src/search/classic/params_override.h
+            meson setup arm64-v8a --buildtype release -Dgtest=false \
+              -Dopenblas_include="$OB_INC" -Dopenblas_libdirs="$OB_LIB" \
+              -Dembed=true -Ddefault_library=static \
+              --cross-file cross-files/aarch64-linux-android
+            ninja -C arm64-v8a
+            "$NDK_BIN/llvm-strip" arm64-v8a/lc0
+          } 2>&1 | tee ../build.log
+          ls -l arm64-v8a/lc0
+
+      - name: Download net and append it to the engine
+        run: |
+          curl -fSL -o net.pb.gz "$NET_URL"
+          gzip -t net.pb.gz
+          ls -l net.pb.gz
+          rm -rf oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs
+          mkdir -p oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs/arm64-v8a
+          python3 - <<'PY'
+          import struct
+          b = open('lc0/arm64-v8a/lc0', 'rb').read()
+          n = open('net.pb.gz', 'rb').read()
+          out = 'oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs/arm64-v8a/liblc0.so'
+          open(out, 'wb').write(b + n + struct.pack('<i', len(n)) + b'Lc0!')
+          print('liblc0.so bytes:', len(b) + len(n) + 8)
+          PY
+
+      - name: Modernize the OEX Gradle project
+        run: |
+          cd oex/LeelaChessEngine
+          rm -f gradlew gradlew.bat; rm -rf gradle
+          cat > settings.gradle <<'G'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'LeelaChessEngine'
+          include ':chessEngineSupportLibrary'
+          include ':leelaChessEngine'
+          G
+          cat > build.gradle <<'G'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'com.android.library' version '8.5.2' apply false
+          }
+          G
+          cat > chessEngineSupportLibrary/build.gradle <<'G'
+          plugins { id 'com.android.library' }
+          android {
+              namespace 'com.kalab.chess.enginesupport'
+              compileSdk 34
+              defaultConfig { minSdk 21 }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          G
+          cat > leelaChessEngine/build.gradle <<G
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.kalab.chess.leelaengine'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.kalab.chess.leelaengine.dev'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode ${{ github.run_number }}
+                  versionName 'lc0-${SHA}-${NETNAME}'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += ['**/*.so']
+                  }
+              }
+              lint { abortOnError false }
+          }
+          dependencies { implementation project(':chessEngineSupportLibrary') }
+          G
+          python3 - <<'PY'
+          import re
+          base = 'leelaChessEngine/src/main/'
+          # manifests
+          p = base + 'AndroidManifest.xml'; s = open(p).read()
+          s = re.sub(r'\s+package="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionCode="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionName="[^"]*"', '', s)
+          s = s.replace('<activity\n            android:name', '<activity\n            android:exported="true"\n            android:name', 1)
+          s = re.sub(r'(android:authorities=")[^"]*(")', r'\1com.kalab.chess.leelaengine.dev.LeelaEngineProvider\2', s)
+          s = re.sub(r'(android:value=")[^"]*LeelaEngineProvider(")', r'\1com.kalab.chess.leelaengine.dev.LeelaEngineProvider\2', s)
+          open(p, 'w').write(s)
+          p = 'chessEngineSupportLibrary/src/main/AndroidManifest.xml'; s = open(p).read()
+          s = re.sub(r'\s+package="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionCode="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionName="[^"]*"', '', s)
+          open(p, 'w').write(s)
+          # engine list + strings
+          import os
+          net = os.environ['NETNAME']
+          p = base + 'res/xml/enginelist.xml'; s = open(p).read()
+          s = s.replace('name="Leela Chess Zero"', 'name="Lc0 dev (%s)"' % net).replace('armeabi-v7a|arm64-v8a', 'arm64-v8a')
+          open(p, 'w').write(s)
+          p = base + 'res/values/strings.xml'; s = open(p).read()
+          s = s.replace('Leela Chess Zero Engine', 'Leela Chess Zero (dev)').replace('>591226<', '>%s<' % net)
+          open(p, 'w').write(s)
+          PY
+          cat leelaChessEngine/src/main/AndroidManifest.xml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          cd oex/LeelaChessEngine
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee ../../build.log
+          cp leelaChessEngine/build/outputs/apk/debug/leelaChessEngine-debug.apk "../../Lc0-dev-${SHA}-${NETNAME}.apk"
+
+      - name: Check the net survived packaging
+        run: |
+          APK="Lc0-dev-${SHA}-${NETNAME}.apk"
+          unzip -o -q "$APK" lib/arm64-v8a/liblc0.so -d chk
+          ls -l chk/lib/arm64-v8a/liblc0.so oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs/arm64-v8a/liblc0.so
+          cmp chk/lib/arm64-v8a/liblc0.so oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs/arm64-v8a/liblc0.so && echo "liblc0.so identical (net intact)"
+          tail -c 4 chk/lib/arm64-v8a/liblc0.so; echo
+
+      - name: Save log branch on failure
+        if: failure()
+        run: |
+          git config --global user.name "ci"; git config --global user.email "ci@users.noreply.github.com"
+          mkdir logs && tail -n 250 build.log > logs/lc0-oex-build.log || true
+          cd logs && git init -q && git checkout -q -b ci-logs && git add . && git commit -qm "lc0 oex build log" \
+            && git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-logs
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="lc0-oex-$(date +%Y%m%d)-${SHA}-${{ github.run_number }}"
+          gh release create "$TAG" "Lc0-dev-${SHA}-${NETNAME}.apk" --repo "$GITHUB_REPOSITORY" \
+            --title "Lc0 OEX app for DroidFish ($TAG)" \
+            --notes "Lc0 development build (master @ ${SHA}) with network ${NETNAME} bundled. arm64 only, CPU (OpenBLAS) backend. Installs next to any official Lc0 OEX app. Open DroidFish -> engine list -> pick 'Lc0 dev'. Lc0 is GPL-3.0; the OEX support library is Apache-2.0."
