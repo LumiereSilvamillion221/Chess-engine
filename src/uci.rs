@@ -24,6 +24,7 @@ struct Settings {
     multi_pv: usize,
     move_overhead: u64,
     report: Report,
+    never_clear_hash: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +34,7 @@ impl Default for Settings {
             multi_pv: 1,
             move_overhead: 100,
             report: Report::Full,
+            never_clear_hash: true,
         }
     }
 }
@@ -72,7 +74,7 @@ pub fn message_loop(mut buffer: VecDeque<String>) {
             ["go", tokens @ ..] => go(&mut threads, &settings, &board, &shared, tokens),
             ["position", tokens @ ..] => position(&mut board, &settings, tokens),
             ["setoption", tokens @ ..] => set_option(&mut threads, &mut settings, &shared, tokens),
-            ["ucinewgame"] => reset(&mut threads, &shared),
+            ["ucinewgame"] => reset(&mut threads, &settings, &shared),
 
             ["stop"] => shared.status.set(Status::STOPPED),
             ["quit"] => {
@@ -155,6 +157,7 @@ fn uci() {
     println!("option name Threads type spin default 1 min 1 max {}", ThreadPool::available_threads());
     println!("option name MoveOverhead type spin default 100 min 0 max 2000");
     println!("option name Minimal type check default false");
+    println!("option name Never Clear Hash type check default true");
     println!("option name Clear Hash type button");
     println!("option name UCI_Chess960 type check default false");
     println!("option name MultiPV type spin default 1 min 1 max {MAX_MOVES}");
@@ -174,9 +177,16 @@ fn compiler() {
     println!("Compiler Features: {}", env!("COMPILER_FEATURES"));
 }
 
-fn reset(threads: &mut ThreadPool, shared: &Arc<SharedContext>) {
+fn reset(threads: &mut ThreadPool, settings: &Settings, shared: &Arc<SharedContext>) {
     threads.clear();
-    shared.tt.clear(threads.len());
+
+    // Keep the transposition table between games/positions so that previously found
+    // mating lines and deep results are not forgotten (use "Clear Hash" to wipe it manually).
+    if settings.never_clear_hash {
+        println!("info string ucinewgame: keeping Hash");
+    } else {
+        shared.tt.clear(threads.len());
+    }
 
     for corrhist in shared.history.all() {
         corrhist.pawn.clear();
@@ -307,9 +317,19 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
             shared.tt.clear(threads.len());
             println!("info string Hash cleared");
         }
+        ["name", "Never", "Clear", "Hash", "value", v] => {
+            settings.never_clear_hash = v.parse().unwrap_or(true);
+            println!("info string set Never Clear Hash to {v}");
+        }
         ["name", "Hash", "value", v] => {
-            shared.tt.resize(threads.len(), v.parse().unwrap());
-            println!("info string set Hash to {v} MB");
+            let size: usize = v.parse().unwrap();
+            // Resizing wipes the table, so skip it when the size does not change.
+            if size == shared.tt.size_mb() {
+                println!("info string Hash already {v} MB, kept");
+            } else {
+                shared.tt.resize(threads.len(), size);
+                println!("info string set Hash to {v} MB");
+            }
         }
         ["name", "Threads", "value", v] => {
             threads.set_count(v.parse().unwrap_or(1));

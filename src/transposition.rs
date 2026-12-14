@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::types::{Move, Score, is_decisive, is_loss, is_valid, is_win};
 
-pub const DEFAULT_TT_SIZE: usize = 16;
+pub const DEFAULT_TT_SIZE: usize = 128;
 
 const MEGABYTE: usize = 1024 * 1024;
 const CLUSTER_SIZE: usize = std::mem::size_of::<Cluster>();
@@ -180,6 +180,11 @@ impl TranspositionTable {
         }
 
         count / ENTRIES_PER_CLUSTER
+    }
+
+    /// Returns the current size of the transposition table in megabytes.
+    pub fn size_mb(&self) -> usize {
+        self.len() * CLUSTER_SIZE / MEGABYTE
     }
 
     pub fn increment_age(&self) {
