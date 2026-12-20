@@ -1,0 +1,177 @@
+name: Build Stockfish dev OEX app (for DroidFish)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Stockfish branch, tag or commit"
+        default: "master"
+  push:
+    paths: ['.github/workflows/stockfish-oex.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  oex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Stockfish and the OEX app skeleton
+        run: |
+          git clone https://github.com/official-stockfish/Stockfish.git
+          git -C Stockfish checkout "${{ inputs.ref || 'master' }}"
+          echo "SHA=$(git -C Stockfish rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+          git clone --branch lc0 --single-branch https://github.com/LeelaChessZero/chessenginesupport-androidlib.git oex
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          echo "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "Using NDK: $NDK"
+
+      - name: Build Stockfish (dotprod + generic ARMv8)
+        working-directory: Stockfish/src
+        run: |
+          set -o pipefail
+          {
+            JNI=../../oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs
+            rm -rf "$JNI"; mkdir -p "$JNI/arm64-v8a"
+            for A in armv8-dotprod armv8; do
+              make clean >/dev/null 2>&1 || true
+              make -j"$(nproc)" build ARCH=$A COMP=ndk
+              "$NDK_BIN/llvm-strip" stockfish
+              OUT="$JNI/arm64-v8a/libstockfish-${A#armv8-}.so"
+              [ "$A" = armv8 ] && OUT="$JNI/arm64-v8a/libstockfish-generic.so"
+              cp stockfish "$OUT"
+              readelf -h "$OUT" | grep -E "Type|Machine"
+              ls -l "$OUT"
+              echo "uci" | true
+            done
+            ls -l "$JNI/arm64-v8a"
+          } 2>&1 | tee ../../build.log
+
+      - name: Modernize the OEX Gradle project and describe the engines
+        run: |
+          cd oex/LeelaChessEngine
+          rm -f gradlew gradlew.bat; rm -rf gradle
+          cat > settings.gradle <<'G'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'StockfishEngine'
+          include ':chessEngineSupportLibrary'
+          include ':leelaChessEngine'
+          G
+          cat > build.gradle <<'G'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'com.android.library' version '8.5.2' apply false
+          }
+          G
+          cat > chessEngineSupportLibrary/build.gradle <<'G'
+          plugins { id 'com.android.library' }
+          android {
+              namespace 'com.kalab.chess.enginesupport'
+              compileSdk 34
+              defaultConfig { minSdk 21 }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          G
+          cat > leelaChessEngine/build.gradle <<G
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.kalab.chess.leelaengine'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.kalab.chess.stockfishdev'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode ${{ github.run_number }}
+                  versionName 'sf-dev-${SHA}'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += ['**/*.so']
+                  }
+              }
+              lint { abortOnError false }
+          }
+          dependencies { implementation project(':chessEngineSupportLibrary') }
+          G
+          python3 - <<'PY'
+          import re, os
+          sha = os.environ['SHA']
+          base = 'leelaChessEngine/src/main/'
+          AUTH = 'com.kalab.chess.stockfishdev.EngineProvider'
+          p = base + 'AndroidManifest.xml'; s = open(p).read()
+          s = re.sub(r'\s+package="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionCode="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionName="[^"]*"', '', s)
+          s = s.replace('<activity\n            android:name', '<activity\n            android:exported="true"\n            android:name', 1)
+          s = re.sub(r'(android:authorities=")[^"]*(")', r'\g<1>' + AUTH + r'\2', s)
+          s = re.sub(r'(android:value=")[^"]*LeelaEngineProvider(")', r'\g<1>' + AUTH + r'\2', s)
+          open(p, 'w').write(s)
+          p = 'chessEngineSupportLibrary/src/main/AndroidManifest.xml'; s = open(p).read()
+          s = re.sub(r'\s+package="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionCode="[^"]*"', '', s)
+          s = re.sub(r'\s+android:versionName="[^"]*"', '', s)
+          open(p, 'w').write(s)
+          open(base + 'res/xml/enginelist.xml', 'w').write(f'''<?xml version="1.0" encoding="utf-8"?>
+          <enginelist>
+              <engine name="Stockfish dev {sha} (dotprod)" filename="libstockfish-dotprod.so" target="arm64-v8a" />
+              <engine name="Stockfish dev {sha} (generic ARMv8)" filename="libstockfish-generic.so" target="arm64-v8a" />
+          </enginelist>
+          ''')
+          p = base + 'res/values/strings.xml'; s = open(p).read()
+          s = s.replace('Leela Chess Zero Engine', 'Stockfish dev (OEX)')
+          s = s.replace('This package provides the Leela Chess Zero engine.', 'This package provides the Stockfish development engine (dotprod and generic ARMv8 builds).')
+          s = s.replace('Leela Chess Zero is released', 'Stockfish is released')
+          s = s.replace('https://github.com/LeelaChessZero/lc0', 'https://github.com/official-stockfish/Stockfish')
+          open(p, 'w').write(s)
+          PY
+          cat leelaChessEngine/src/main/AndroidManifest.xml leelaChessEngine/src/main/res/xml/enginelist.xml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          cd oex/LeelaChessEngine
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee -a ../../build.log
+          cp leelaChessEngine/build/outputs/apk/debug/leelaChessEngine-debug.apk "../../Stockfish-dev-${SHA}.apk"
+
+      - name: Check engines survived packaging
+        run: |
+          unzip -o -q "Stockfish-dev-${SHA}.apk" 'lib/arm64-v8a/*' -d chk
+          for f in chk/lib/arm64-v8a/*.so; do
+            cmp "$f" "oex/LeelaChessEngine/leelaChessEngine/src/main/jniLibs/arm64-v8a/$(basename "$f")" && echo "$(basename "$f") identical"
+          done
+
+      - name: Save log branch on failure
+        if: failure()
+        run: |
+          git config --global user.name "ci"; git config --global user.email "ci@users.noreply.github.com"
+          mkdir logs && tail -n 250 build.log > logs/stockfish-oex-build.log || true
+          cd logs && git init -q && git checkout -q -b ci-logs && git add . && git commit -qm "stockfish oex build log" \
+            && git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-logs
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="sf-oex-$(date +%Y%m%d)-${SHA}-${{ github.run_number }}"
+          gh release create "$TAG" "Stockfish-dev-${SHA}.apk" --repo "$GITHUB_REPOSITORY" \
+            --title "Stockfish dev OEX app for DroidFish ($TAG)" \
+            --notes "Stockfish development build (master @ ${SHA}) as an OEX engine app, arm64, Android 10+. Two engines: dotprod (ARMv8.2-A, faster) and generic ARMv8. Nets are built in. GPL-3.0."
